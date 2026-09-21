@@ -23,13 +23,14 @@ import (
 type Manager struct {
 	bus *events.Bus
 
-	mu      sync.RWMutex
-	order   []string                 // device ids in config order
-	devices map[string]device.Device // id → device
-	latest  map[string]device.State  // id → most recent state (event-driven)
-	labels  map[string]deviceLabels  // editable presentation metadata
-	ops     map[string]*deviceOperation
-	health  map[string]DeviceDiagnostics
+	mu       sync.RWMutex
+	order    []string                 // device ids in config order
+	devices  map[string]device.Device // id → device
+	latest   map[string]device.State  // id → most recent state (event-driven)
+	latestAt map[string]time.Time     // reject queued events older than a synchronous read
+	labels   map[string]deviceLabels  // editable presentation metadata
+	ops      map[string]*deviceOperation
+	health   map[string]DeviceDiagnostics
 
 	unsubscribe func()
 	done        chan struct{}
@@ -76,17 +77,19 @@ func (op *deviceOperation) unlock() { op.mu.Unlock() }
 // events. It works correctly with zero devices. Call Close to stop it.
 func New(bus *events.Bus, devices []device.Device) *Manager {
 	m := &Manager{
-		bus:     bus,
-		devices: make(map[string]device.Device, len(devices)),
-		latest:  make(map[string]device.State, len(devices)),
-		labels:  make(map[string]deviceLabels, len(devices)),
-		ops:     make(map[string]*deviceOperation, len(devices)),
-		health:  make(map[string]DeviceDiagnostics, len(devices)),
-		done:    make(chan struct{}),
+		bus:      bus,
+		devices:  make(map[string]device.Device, len(devices)),
+		latest:   make(map[string]device.State, len(devices)),
+		latestAt: make(map[string]time.Time, len(devices)),
+		labels:   make(map[string]deviceLabels, len(devices)),
+		ops:      make(map[string]*deviceOperation, len(devices)),
+		health:   make(map[string]DeviceDiagnostics, len(devices)),
+		done:     make(chan struct{}),
 	}
 	for _, d := range devices {
 		m.order = append(m.order, d.ID())
 		m.devices[d.ID()] = d
+		m.latestAt[d.ID()] = time.Now()
 		m.latest[d.ID()] = d.State() // seed cache from initial device state
 		m.labels[d.ID()] = labelsOf(d)
 		m.ops[d.ID()] = newDeviceOperation(d)
@@ -110,8 +113,9 @@ func (m *Manager) consume(sub <-chan events.Event, resync <-chan struct{}) {
 			}
 			if ev.Type == events.StateChanged {
 				m.mu.Lock()
-				if _, known := m.devices[ev.DeviceID]; known {
+				if _, known := m.devices[ev.DeviceID]; known && !ev.Time.Before(m.latestAt[ev.DeviceID]) {
 					m.latest[ev.DeviceID] = ev.State
+					m.latestAt[ev.DeviceID] = ev.Time
 				}
 				m.mu.Unlock()
 			}
@@ -157,6 +161,7 @@ func (m *Manager) resyncLatest() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, dev := range m.devices {
+		m.latestAt[id] = time.Now()
 		m.latest[id] = dev.State()
 	}
 }
@@ -203,6 +208,7 @@ func (m *Manager) Close() {
 	m.order = nil
 	clear(m.devices)
 	clear(m.latest)
+	clear(m.latestAt)
 	clear(m.labels)
 	clear(m.ops)
 	clear(m.health)
@@ -224,6 +230,7 @@ func (m *Manager) Add(d device.Device) error {
 	}
 	m.order = append(m.order, id)
 	m.devices[id] = d
+	m.latestAt[id] = time.Now()
 	m.latest[id] = d.State()
 	m.labels[id] = labelsOf(d)
 	m.ops[id] = newDeviceOperation(d)
@@ -260,6 +267,7 @@ func (m *Manager) Remove(id string) bool {
 	}
 	delete(m.devices, id)
 	delete(m.latest, id)
+	delete(m.latestAt, id)
 	delete(m.labels, id)
 	delete(m.ops, id)
 	delete(m.health, id)
@@ -300,6 +308,7 @@ func (m *Manager) Replace(d device.Device) bool {
 	}
 	op.device = d
 	m.devices[id] = d
+	m.latestAt[id] = time.Now()
 	m.labels[id] = labelsOf(d)
 	_, pollable := d.(device.Pollable)
 	entry := m.health[id]
@@ -392,12 +401,14 @@ func (m *Manager) Command(id string, req control.Request) (DeviceView, bool, err
 		return DeviceView{}, true, err
 	}
 	m.recordCommand(id, req.Action, nil)
+	readAt := time.Now()
 	view := m.viewOf(dev, dev.State())
 	// Command events update this cache asynchronously too, but writing the fresh
 	// state here makes an immediate snapshot authoritative even if a subscriber
 	// was briefly backlogged.
 	m.mu.Lock()
 	m.latest[id] = view.State
+	m.latestAt[id] = readAt
 	m.mu.Unlock()
 	return view, true, nil
 }
@@ -432,6 +443,7 @@ func (m *Manager) pollLocked(id string, dev device.Device) (state device.State, 
 		return device.State{}, false, false, nil
 	}
 	state, err = pd.Poll()
+	readAt := time.Now()
 	m.recordPoll(id, err)
 	// Some devices remain controllable without a live reply (for example, a TV
 	// that can still be woken by MAC). Their Poll returns a meaningful fallback
@@ -444,6 +456,7 @@ func (m *Manager) pollLocked(id string, dev device.Device) (state device.State, 
 	previous := m.latest[id]
 	changed = previous != state
 	m.latest[id] = state
+	m.latestAt[id] = readAt
 	m.mu.Unlock()
 	if changed {
 		m.bus.Publish(events.Event{Type: events.StateChanged, DeviceID: id, State: state})

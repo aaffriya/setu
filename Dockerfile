@@ -10,7 +10,7 @@
 FROM --platform=$BUILDPLATFORM oven/bun:1.4.0-alpine AS web
 WORKDIR /web
 # Copy manifests first for dependency-layer caching.
-COPY web/package.json web/bun.lock ./
+COPY web/package.json web/bun.lock web/bunfig.toml ./
 RUN bun install --frozen-lockfile
 COPY web/ ./
 RUN bun run build

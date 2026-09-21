@@ -3,6 +3,7 @@
 package control
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"setu/internal/device"
@@ -55,7 +56,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support brightness")
 		}
 		var pct int
-		if err := json.Unmarshal(req.Value, &pct); err != nil {
+		if err := decodeValue(req.Value, &pct); err != nil {
 			return invalid("set_brightness requires an integer value 0–100")
 		}
 		if pct < 0 || pct > 100 {
@@ -71,12 +72,16 @@ func apply(dev device.Device, req Request, execute bool) error {
 		if !ok {
 			return invalid("device does not support color")
 		}
-		var color device.Color
-		if err := json.Unmarshal(req.Value, &color); err != nil {
+		var channels struct {
+			R *uint8 `json:"r"`
+			G *uint8 `json:"g"`
+			B *uint8 `json:"b"`
+		}
+		if err := decodeValue(req.Value, &channels); err != nil || channels.R == nil || channels.G == nil || channels.B == nil {
 			return invalid(`set_color requires a {"r","g","b"} value`)
 		}
 		if execute {
-			return d.SetColor(color)
+			return d.SetColor(device.Color{R: *channels.R, G: *channels.G, B: *channels.B})
 		}
 		return nil
 
@@ -86,7 +91,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support color temperature")
 		}
 		var kelvin int
-		if err := json.Unmarshal(req.Value, &kelvin); err != nil {
+		if err := decodeValue(req.Value, &kelvin); err != nil {
 			return invalid("set_color_temp requires a Kelvin integer (e.g. 2700)")
 		}
 		minKelvin, maxKelvin := d.ColorTempRange()
@@ -104,7 +109,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support scenes")
 		}
 		var id int
-		if err := json.Unmarshal(req.Value, &id); err != nil {
+		if err := decodeValue(req.Value, &id); err != nil {
 			return invalid("set_scene requires a scene id integer")
 		}
 		supported := false
@@ -128,7 +133,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support scenes")
 		}
 		var speed int
-		if err := json.Unmarshal(req.Value, &speed); err != nil {
+		if err := decodeValue(req.Value, &speed); err != nil {
 			return invalid("set_scene_speed requires an integer (10–200)")
 		}
 		if speed < 10 || speed > 200 {
@@ -145,7 +150,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support speed")
 		}
 		var step int
-		if err := json.Unmarshal(req.Value, &step); err != nil {
+		if err := decodeValue(req.Value, &step); err != nil {
 			return invalid("set_speed requires a step integer")
 		}
 		minStep, maxStep := d.SpeedRange()
@@ -163,7 +168,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support sleep mode")
 		}
 		var on bool
-		if err := json.Unmarshal(req.Value, &on); err != nil {
+		if err := decodeValue(req.Value, &on); err != nil {
 			return invalid("set_sleep requires true or false")
 		}
 		if execute {
@@ -177,7 +182,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support a light")
 		}
 		var on bool
-		if err := json.Unmarshal(req.Value, &on); err != nil {
+		if err := decodeValue(req.Value, &on); err != nil {
 			return invalid("set_light requires true or false")
 		}
 		if execute {
@@ -191,7 +196,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support a timer")
 		}
 		var hours int
-		if err := json.Unmarshal(req.Value, &hours); err != nil {
+		if err := decodeValue(req.Value, &hours); err != nil {
 			return invalid("set_timer requires an hours integer (0 cancels)")
 		}
 		supported := false
@@ -232,7 +237,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support absolute volume")
 		}
 		var pct int
-		if err := json.Unmarshal(req.Value, &pct); err != nil {
+		if err := decodeValue(req.Value, &pct); err != nil {
 			return invalid("set_volume requires an integer 0–100")
 		}
 		if pct < 0 || pct > 100 {
@@ -249,7 +254,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support remote keys")
 		}
 		var key string
-		if err := json.Unmarshal(req.Value, &key); err != nil {
+		if err := decodeValue(req.Value, &key); err != nil {
 			return invalid(`key requires a string value like "KEY_HOME"`)
 		}
 		if execute {
@@ -263,7 +268,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support press-and-hold keys")
 		}
 		var key string
-		if err := json.Unmarshal(req.Value, &key); err != nil {
+		if err := decodeValue(req.Value, &key); err != nil {
 			return invalid(`key_down/key_up require a string value like "KEY_RIGHT"`)
 		}
 		if !execute {
@@ -280,7 +285,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support text input")
 		}
 		var text string
-		if err := json.Unmarshal(req.Value, &text); err != nil {
+		if err := decodeValue(req.Value, &text); err != nil {
 			return invalid("send_text requires a string value")
 		}
 		if text == "" {
@@ -297,7 +302,7 @@ func apply(dev device.Device, req Request, execute bool) error {
 			return invalid("device does not support apps")
 		}
 		var id string
-		if err := json.Unmarshal(req.Value, &id); err != nil {
+		if err := decodeValue(req.Value, &id); err != nil {
 			return invalid("launch_app requires an app id string")
 		}
 		supported := false
@@ -328,4 +333,13 @@ func apply(dev device.Device, req Request, execute bool) error {
 	default:
 		return invalid("unknown action: " + req.Action)
 	}
+}
+
+// JSON null otherwise silently decodes to the zero value of an int, bool, or
+// string. Commands require an explicit value; zero and false remain valid.
+func decodeValue(raw json.RawMessage, target any) error {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return invalid("command requires a non-null value")
+	}
+	return json.Unmarshal(raw, target)
 }

@@ -157,6 +157,9 @@ func load(file *store.Store) (State, error) {
 	if state.Items == nil {
 		state.Items = []User{}
 	}
+	if len(state.Items) > MaxUsers {
+		return State{}, ErrFull
+	}
 	for i := range state.Items {
 		// The file is editable and an id becomes a URL segment. Anything that
 		// could not have been written by Setu is a hand edit, and letting it

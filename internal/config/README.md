@@ -19,9 +19,9 @@ Bad ports, durations, or incomplete TLS pairs fail startup.
 
 `Preflight` checks the environment this configuration is about to run in and
 returns every finding at once, fatal ones first, so a refused start says all its
-reasons rather than one per restart. It touches nothing: the state directory is
-probed with a temporary file that is removed again, and the certificate is
-parsed but never served.
+reasons rather than one per restart. A missing state directory may be created.
+The directory is probed with a temporary file that is removed again, and the
+certificate is parsed but never served.
 
 Fatal: a state directory this process cannot write, a bind address no interface
 on this host has, an unusable TLS pair, a negative poll interval. Warnings: the

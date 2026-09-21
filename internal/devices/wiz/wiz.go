@@ -63,6 +63,7 @@ type base struct {
 	discoverer           *Discoverer       // brand-specific UDP discovery
 	bus                  *events.Bus
 	timeout              time.Duration
+	port                 int // zero uses the hardware port; local peers use an ephemeral port
 
 	mu    sync.Mutex
 	ip    net.IP // cached resolved IP (nil until resolved)
@@ -115,7 +116,11 @@ func (b *base) rpc(ip net.IP, method string, params map[string]any) (*pilotResul
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: ip, Port: port})
+	remotePort := b.port
+	if remotePort == 0 {
+		remotePort = port
+	}
+	conn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: ip, Port: remotePort})
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +140,9 @@ func (b *base) rpc(ip net.IP, method string, params map[string]any) (*pilotResul
 	}
 	if resp.Error != nil {
 		return nil, fmt.Errorf("wiz %s: %s", b.id, resp.Error.Message)
+	}
+	if resp.Method != method || resp.Result == nil {
+		return nil, fmt.Errorf("wiz %s: missing or mismatched %s reply", b.id, method)
 	}
 	return resp.Result, nil
 }

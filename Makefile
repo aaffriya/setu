@@ -5,7 +5,7 @@ PKG     := ./cmd/setu
 WEB     := web
 LDFLAGS := -s -w
 
-.PHONY: all web build run dev docker fmt vet test tidy clean clean-web help
+.PHONY: all web build run dev docker fmt vet test test-go test-web test-race test-e2e test-fuzz test-cross-build tidy clean clean-web help
 
 all: build ## Build frontend + host binary (default)
 
@@ -31,8 +31,25 @@ fmt: ## Format Go sources
 vet: ## Run go vet
 	go vet ./...
 
-test: ## Run Go tests
-	go test ./...
+test: test-go test-web ## Run Go and web regression suites
+
+test-go: ## Run uncached Go tests
+	go test -count=1 -timeout=5m ./...
+
+test-web: ## Run legacy, unit and Chromium component tests
+	cd $(WEB) && bun run test
+
+test-race: ## Run Go tests with the native race detector
+	go test -race -count=1 -timeout=5m ./...
+
+test-e2e: ## Build and exercise shipping binary and isolated browser journeys
+	cd $(WEB) && bun run test:e2e
+
+test-fuzz: ## Run bounded parser fuzzing (FUZZ_TIME defaults to 5s each)
+	sh scripts/test-fuzz.sh
+
+test-cross-build: ## Compile the shipping binary for every Docker target
+	sh scripts/test-cross-build.sh
 
 tidy: ## Tidy go.mod / go.sum
 	go mod tidy

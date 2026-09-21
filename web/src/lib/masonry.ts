@@ -58,8 +58,20 @@ export function masonry(node: HTMLElement) {
   // or shrinks (expand/collapse).
   const ro = new ResizeObserver(layout)
   ro.observe(node)
+  const observedChildren = new Set<Element>()
   const observeChildren = () => {
-    for (const child of node.children) ro.observe(child)
+    for (const child of observedChildren) {
+      if (child.parentElement !== node) {
+        ro.unobserve(child)
+        observedChildren.delete(child)
+      }
+    }
+    for (const child of node.children) {
+      if (!observedChildren.has(child)) {
+        ro.observe(child)
+        observedChildren.add(child)
+      }
+    }
   }
   observeChildren()
 
@@ -75,6 +87,7 @@ export function masonry(node: HTMLElement) {
   return {
     destroy() {
       ro.disconnect()
+      observedChildren.clear()
       mo.disconnect()
       node.style.gridAutoRows = ''
       node.style.rowGap = ''

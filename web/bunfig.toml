@@ -1,0 +1,4 @@
+[install]
+# Vitest's transitive flatted package ships Go examples. Keep dependency files
+# under .bun so Go's ./... traversal does not treat them as Setu packages.
+linker = "isolated"

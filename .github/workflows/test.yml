@@ -1,0 +1,121 @@
+name: test
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go ${{ matrix.go }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.23.0', '1.27.1']
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: go.sum
+      - name: Go format
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            printf '%s\n' "$files"
+            exit 1
+          fi
+      - run: go vet ./...
+      - name: Uncached Go tests, first process
+        run: go test -count=1 -timeout=5m ./...
+      - name: Uncached Go tests and coverage, second process
+        run: |
+          go test -count=1 -timeout=5m -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out > coverage.functions.txt
+          sh scripts/check-go-coverage.sh coverage.out
+      - run: go build ./...
+      - name: Cross-build shipping binary for Docker platforms
+        if: matrix.go == '1.27.1'
+        run: sh scripts/test-cross-build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: go-coverage-${{ matrix.go }}
+          path: |
+            coverage.out
+            coverage.functions.txt
+          if-no-files-found: error
+
+  race:
+    name: Race and parser fuzzing (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.1'
+      - run: go test -race -count=1 -timeout=5m ./...
+      - name: Repeat concurrency boundaries with shuffled order
+        run: go test -race -shuffle=on -count=10 -timeout=5m ./internal/events ./internal/manager
+      - name: Bounded parser fuzzing
+        if: runner.os == 'Linux'
+        run: sh scripts/test-fuzz.sh
+
+  web:
+    name: Web (Node, Vitest, Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.1'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.0'
+      - run: bun install --frozen-lockfile
+      - name: Keep one npm-package lockfile
+        run: |
+          test ! -e package-lock.json
+          test ! -e npm-shrinkwrap.json
+      - run: bunx --no-install playwright install --with-deps chromium webkit
+      - name: All non-E2E web suites, first process
+        run: bun run test
+      - name: All non-E2E web suites and coverage, second process
+        run: bun run test:coverage
+      - run: bun run check
+      - run: bun run build
+      - name: Shipping binary and browser-to-device journeys
+        run: bun run test:e2e
+      - name: WebKit component and mobile interaction regressions
+        run: bun run test:webkit
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: web-coverage-and-failures
+          path: |
+            web/coverage/
+            web/.vitest/
+            web/test-results/
+          include-hidden-files: true
+          if-no-files-found: warn

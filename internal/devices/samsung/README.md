@@ -17,9 +17,9 @@ reconnects.
 Resolution is cached IP → ARP → MAC-verified SSDP. `On` bypasses resolution and
 sends WoL. `Off` checks live power before using toggle key `KEY_POWER`.
 `Poll` keeps `Online=true` for MAC-based wake control but returns
-`ErrPollNoResponse` when live REST contact fails. Consequently this driver does
-not opt into reachability automations: its `Online` means control availability,
-not a successful live response.
+`ErrPollNoResponse` when live REST contact fails. It opts into reachability
+automations through the separate `Reachable()` signal, which records live REST
+contact while `Online` continues to mean MAC-based control availability.
 
 Pairing tokens are mode-`0600`
 `$SETU_STATE_DIR/setu-samsung-<id>.token` files. Set a persistent state

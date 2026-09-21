@@ -45,21 +45,28 @@ export const lastUpdated = writable<number>(0)
 // or when the server could not be asked — the UI then shows everything and lets
 // the server refuse what it must, which is the same guarantee either way.
 export const session = writable<Session | null>(null)
+// Unlike per-device generations, this never resets when an account is cleared.
+// Work started by one token must not populate or command the next account.
+let accountGeneration = 0
+let sessionGeneration = 0
 
 // loadSession is called on start, after the token changes, and on resume. The
 // answer is small and changes only when the administrator edits an account, so
 // it deliberately does not ride along with every device refresh.
 export async function loadSession(): Promise<void> {
+  const account = accountGeneration
+  const generation = ++sessionGeneration
   if (!getToken()) {
     session.set(null)
     return
   }
   try {
-    session.set(await getSession())
+    const next = await getSession()
+    if (account === accountGeneration && generation === sessionGeneration) session.set(next)
   } catch {
     // An older Setu has no /api/session, and an unreachable one has no answer.
     // Neither is a reason to lock the person out of their own app.
-    session.set(null)
+    if (account === accountGeneration && generation === sessionGeneration) session.set(null)
   }
 }
 
@@ -191,12 +198,15 @@ function loadCache(): Device[] {
 // keyed by device id, cost nothing to keep, and the same person switching
 // between their own two tokens should not lose their layout.
 export function forgetAccountState(): void {
+  accountGeneration++
+  refreshGeneration++
   devices.set([])
   session.set(null)
   lastUpdated.set(0)
   authoritativeVersions.clear()
   commandGenerations.clear()
   commandQueues.clear()
+  setError('')
   // devices.set above queued a write of the now-empty list; drop it so the
   // removal below is not immediately undone by the pending flush.
   clearTimeout(cacheTimer)
@@ -286,7 +296,9 @@ export async function refresh(hardwareRefresh = false): Promise<void> {
 // the card appears, renames, or disappears without waiting for a full reload.
 
 export async function addDevice(spec: DeviceSpec): Promise<Device> {
+  const account = accountGeneration
   const device = await postDevice(spec)
+  if (account !== accountGeneration) throw new Error('Account changed.')
   noteAuthoritative(device.id)
   devices.update((list) => [...list.filter((item) => item.id !== device.id), device])
   lastUpdated.set(Date.now())
@@ -297,13 +309,17 @@ export async function renameDevice(
   id: string,
   labels: { name?: string; model?: string },
 ): Promise<void> {
+  const account = accountGeneration
   const updated = await patchDevice(id, labels)
+  if (account !== accountGeneration) return
   noteAuthoritative(id)
   devices.update((list) => list.map((device) => (device.id === id ? updated : device)))
 }
 
 export async function removeDevice(id: string): Promise<void> {
+  const account = accountGeneration
   await removeStoredDevice(id)
+  if (account !== accountGeneration) return
   authoritativeVersions.delete(id)
   devices.update((list) => list.filter((device) => device.id !== id))
   // Preferences are keyed by device id; leaving them behind would silently
@@ -337,9 +353,11 @@ export async function removeDevice(id: string): Promise<void> {
 // The returned view follows the same authoritative reconciliation path as a
 // normal command response.
 export async function refreshDevice(id: string): Promise<boolean> {
+  const account = accountGeneration
   const authoritativeVersion = authoritativeVersions.get(id) ?? 0
   try {
     const updated = await fetchDeviceRefresh(id)
+    if (account !== accountGeneration) return false
     // A WebSocket event or command response that arrived while this read was
     // in flight is newer; do not replace it with the earlier refresh snapshot.
     if ((authoritativeVersions.get(id) ?? 0) === authoritativeVersion) {
@@ -351,6 +369,7 @@ export async function refreshDevice(id: string): Promise<boolean> {
     setError('')
     return true
   } catch (err) {
+    if (account !== accountGeneration) return false
     if (err instanceof ApiError) {
       if (
         err.device?.id === id &&
@@ -384,9 +403,13 @@ function sendCommandInOrder(
   id: string,
   action: CommandAction,
   value?: number | Color | string | boolean,
+  account = accountGeneration,
 ): Promise<Device> {
   const previous = commandQueues.get(id) ?? Promise.resolve()
-  const current = previous.then(() => sendCommand(id, action, value))
+  const current = previous.then(() => {
+    if (account !== accountGeneration) throw new Error('Account changed.')
+    return sendCommand(id, action, value)
+  })
   const tail = current.then(
     () => undefined,
     () => undefined,
@@ -406,6 +429,7 @@ export async function command(
   action: CommandAction,
   value?: number | Color | string | boolean,
 ): Promise<boolean> {
+  const account = accountGeneration
   const generation = (commandGenerations.get(id) ?? 0) + 1
   commandGenerations.set(id, generation)
   const authoritativeVersion = authoritativeVersions.get(id) ?? 0
@@ -418,13 +442,15 @@ export async function command(
     list.map((d) => (d.id === id ? { ...d, state: applyOptimistic(d, action, value) } : d)),
   )
   try {
-    const updated = await sendCommandInOrder(id, action, value)
+    const updated = await sendCommandInOrder(id, action, value, account)
+    if (account !== accountGeneration) return false
     if (commandGenerations.get(id) === generation) {
       noteAuthoritative(id)
       devices.update((list) => list.map((d) => (d.id === id ? updated : d)))
     }
     return true
   } catch (err) {
+    if (account !== accountGeneration) return false
     if (commandGenerations.get(id) === generation) {
       if (err instanceof ApiError && err.device?.id === id) {
         // The device command failed at the transport boundary, but the server
@@ -610,25 +636,26 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let backoff = 1000
 let stopped = false
 let reconcileOnOpen = false
-let inventoryRefreshRunning = false
+let inventoryRefreshRunning: number | null = null
 let inventoryRefreshPending = false
 
 // Inventory events can arrive in a short burst (for example, a restore plus
 // grant pruning). Coalesce them, but keep one trailing refresh when an event
 // lands during the current request so the final mutation cannot be missed.
 async function reconcileVisibleInventory(): Promise<void> {
-  if (inventoryRefreshRunning) {
+  const account = accountGeneration
+  if (inventoryRefreshRunning === account) {
     inventoryRefreshPending = true
     return
   }
-  inventoryRefreshRunning = true
+  inventoryRefreshRunning = account
   try {
     do {
       inventoryRefreshPending = false
       await Promise.all([refresh(false), loadSession()])
-    } while (inventoryRefreshPending)
+    } while (account === accountGeneration && inventoryRefreshPending)
   } finally {
-    inventoryRefreshRunning = false
+    if (inventoryRefreshRunning === account) inventoryRefreshRunning = null
   }
 }
 

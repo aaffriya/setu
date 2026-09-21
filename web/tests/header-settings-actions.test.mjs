@@ -203,14 +203,7 @@ test('Scenes require an eligible non-WoL device before opening', () => {
   assert.match(scenes, /disabled=\{!canRun\(scene\.id\)\}/)
 })
 
-test('inventory WebSocket events reconcile lists and grants without refresh storms', () => {
-  assert.match(store, /msg\.type === 'inventory_changed'/)
-  assert.match(store, /Promise\.all\(\[refresh\(false\), loadSession\(\)\]\)/)
-  assert.match(store, /inventoryRefreshPending = true/)
-  assert.match(store, /while \(inventoryRefreshPending\)/)
-  assert.match(store, /reconcileOnOpen = true/)
-  assert.match(store, /msg\.type !== 'snapshot' && msg\.type !== 'state_changed'/)
-})
+// Inventory coalescing and reconnect now execute in unit/socket-lifecycle.test.ts.
 
 test('small control labels and weekday order are explicit', () => {
   assert.match(deviceCard, />Fan speed</)
@@ -280,13 +273,8 @@ test('automation editor preserves typed catalog values and supports nested rules
   assert.match(automations, /!enabled\.has\(action\.automation_id\)/)
 })
 
-test('late command responses cannot replace a newer command state', () => {
-  assert.match(store, /commandGenerations\.get\(id\) === generation/)
-  assert.match(store, /const commandQueues = new Map<string, Promise<void>>\(\)/)
-  assert.match(store, /previous\.then\(\(\) => sendCommand\(id, action, value\)\)/)
-  assert.match(store, /authoritativeVersions\.get\(id\).*=== authoritativeVersion/)
-  assert.match(store, /err instanceof ApiError && err\.device\?\.id === id/)
-})
+// Command ordering, reconciled errors and account races execute in
+// unit/store-reconciliation.test.ts rather than asserting source spelling.
 
 test('favourite replay respects per-scene brightness behavior and stops after a failed mode command', () => {
   const applyFavorite = store.slice(

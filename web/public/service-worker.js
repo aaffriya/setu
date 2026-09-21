@@ -108,7 +108,7 @@ self.addEventListener('fetch', (event) => {
             // HTML under the asset URL — and cache-first would serve that
             // forever. Same guard keeps error responses out.
             const type = res.headers.get('content-type') || ''
-            if (res.ok && !type.includes('text/html')) {
+            if (res.ok && !res.redirected && !type.includes('text/html')) {
               const copy = res.clone()
               try {
                 const cache = await caches.open(CACHE)

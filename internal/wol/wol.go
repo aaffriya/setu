@@ -42,17 +42,23 @@ func Send(mac string) error {
 		return err
 	}
 
+	return sendPackets(packet, broadcastIPs(), conn.WriteToUDP, time.Sleep)
+}
+
+// Keep the bounded send policy independent of socket setup so tests can record
+// destinations and failures without broadcasting to household hardware.
+func sendPackets(packet []byte, targets []net.IP, write func([]byte, *net.UDPAddr) (int, error), pause func(time.Duration)) error {
 	sent := 0
 	for attempt := 0; attempt < sendRepeats; attempt++ {
-		for _, ip := range broadcastIPs() {
+		for _, ip := range targets {
 			for _, port := range []int{9, 7} {
-				if _, err := conn.WriteToUDP(packet, &net.UDPAddr{IP: ip, Port: port}); err == nil {
+				if _, err := write(packet, &net.UDPAddr{IP: ip, Port: port}); err == nil {
 					sent++
 				}
 			}
 		}
 		if attempt+1 < sendRepeats {
-			time.Sleep(repeatDelay)
+			pause(repeatDelay)
 		}
 	}
 	if sent == 0 {
@@ -84,12 +90,16 @@ func magicPacket(mac string) ([]byte, error) {
 // broadcastIPs returns the limited broadcast plus each non-loopback IPv4
 // interface's directed broadcast address (host bits set to 1).
 func broadcastIPs() []net.IP {
-	out := []net.IP{net.IPv4bcast}
-	seen := map[string]bool{net.IPv4bcast.String(): true}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return out
+		return []net.IP{net.IPv4bcast}
 	}
+	return interfaceBroadcastIPs(addrs)
+}
+
+func interfaceBroadcastIPs(addrs []net.Addr) []net.IP {
+	out := []net.IP{net.IPv4bcast}
+	seen := map[string]bool{net.IPv4bcast.String(): true}
 	for _, a := range addrs {
 		ipnet, ok := a.(*net.IPNet)
 		if !ok {

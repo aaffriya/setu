@@ -10,6 +10,8 @@ const worker = readFileSync(new URL('../public/service-worker.js', import.meta.u
 function loadWorker(cachedRoot, options = {}) {
   const handlers = {}
   const added = []
+  const written = []
+  const deleted = []
   const network = {
     source: 'network',
     redirected: false,
@@ -19,6 +21,7 @@ function loadWorker(cachedRoot, options = {}) {
       return this
     },
   }
+  Object.assign(network, options.network)
   let networkCalls = 0
   let claimCalls = 0
 
@@ -33,12 +36,16 @@ function loadWorker(cachedRoot, options = {}) {
       if (options.rejectCacheRead) throw new Error('cache read failed')
       return cachedRoot
     },
-    put: async () => {},
+    put: async (request) => {
+      if (options.rejectCacheWrite) throw new Error('cache write failed')
+      written.push(request.url)
+    },
   }
   const context = {
     URL,
     caches: {
-      delete: async () => {
+      delete: async (key) => {
+        deleted.push(key)
         if (options.rejectCacheDelete) throw new Error('cache delete failed')
         return true
       },
@@ -76,6 +83,8 @@ function loadWorker(cachedRoot, options = {}) {
   vm.runInNewContext(worker, context)
   return {
     added,
+    written,
+    deleted,
     handlers,
     network,
     claimCalls: () => claimCalls,
@@ -158,5 +167,47 @@ test('cache cleanup errors do not prevent worker activation', async () => {
   const app = loadWorker(null, { rejectCacheOpen: true, rejectCacheKeys: true })
 
   await activate(app)
+  assert.equal(app.claimCalls(), 1)
+})
+
+
+test('API, WebSocket, foreign origins and mutations bypass worker caching entirely', () => {
+  const app = loadWorker(null)
+  for (const [url, method] of [
+    ['https://setu.test/api/devices', 'GET'],
+    ['https://setu.test/api/recover', 'GET'],
+    ['https://setu.test/ws?token=synthetic', 'GET'],
+    ['https://foreign.test/assets/app.js', 'GET'],
+    ['https://setu.test/assets/app.js', 'POST'],
+  ]) {
+    let intercepted = false
+    app.handlers.fetch({ request: { url, method, mode: 'cors' }, respondWith: () => { intercepted = true } })
+    assert.equal(intercepted, false, `${method} ${url}`)
+  }
+  assert.equal(app.networkCalls(), 0)
+})
+
+test('runtime caching refuses HTML, failures and redirects, but accepts a good asset', async () => {
+  for (const [network, cached] of [
+    [{ headers: { get: () => 'text/html; charset=utf-8' } }, false],
+    [{ ok: false }, false],
+    [{ redirected: true }, false],
+    [{}, true],
+  ]) {
+    const app = loadWorker(null, { network })
+    assert.equal(await fetchStatic(app), app.network)
+    assert.equal(app.written.length, cached ? 1 : 0)
+  }
+})
+
+test('cache write failure does not turn a valid network asset into an error', async () => {
+  const app = loadWorker(null, { rejectCacheWrite: true })
+  assert.equal(await fetchStatic(app), app.network)
+})
+
+test('activation removes only old Setu caches and preserves unrelated/current caches', async () => {
+  const app = loadWorker(null, { cacheKeys: ['other-app', 'setu-shell-old', 'setu-shell-test-build'] })
+  await activate(app)
+  assert.deepEqual(app.deleted, ['setu-shell-old'])
   assert.equal(app.claimCalls(), 1)
 })

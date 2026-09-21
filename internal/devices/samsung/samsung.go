@@ -466,9 +466,20 @@ func (b *base) dialWSLocked(ctx context.Context) (*websocket.Conn, error) {
 	// pairTimeout for it.
 	connCtx, cancelConn := context.WithTimeout(ctx, pairTimeout)
 	defer cancelConn()
-	if _, data, err := c.Read(connCtx); err == nil {
-		b.handleEvent(data)
+	_, data, err := c.Read(connCtx)
+	if err != nil {
+		_ = c.CloseNow()
+		b.invalidateIP()
+		return nil, fmt.Errorf("samsung %s: pairing response: %w", b.id, err)
 	}
+	var greeting struct {
+		Event string `json:"event"`
+	}
+	if err := json.Unmarshal(data, &greeting); err != nil || greeting.Event != "ms.channel.connect" {
+		_ = c.CloseNow()
+		return nil, fmt.Errorf("samsung %s: pairing was not accepted", b.id)
+	}
+	b.handleEvent(data)
 	go b.drainWS(c)
 	return c, nil
 }

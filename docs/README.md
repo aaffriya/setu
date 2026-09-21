@@ -6,6 +6,10 @@ Read only the document closest to the change.
 
 - [`runtime.md`](runtime.md): command/event flow, poll timing, online semantics,
   browser lifecycle, persistence, and address caching.
+- [`testing-plan.md`](testing-plan.md): history-informed regression coverage,
+  isolated test fixtures, implementation batches, and CI acceptance criteria.
+- [`testing-regressions.md`](testing-regressions.md): implemented behavior tests,
+  bugs reproduced and fixed, validation results, and commit review notes.
 
 ## Native protocols
 

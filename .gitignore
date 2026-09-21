@@ -41,6 +41,9 @@ go.work.sum
 /web/node_modules/
 /web/dist/*
 !/web/dist/.gitkeep
+/web/coverage/
+/web/.vitest/
+/web/test-results/
 
 # Runtime artifacts
 /run/
