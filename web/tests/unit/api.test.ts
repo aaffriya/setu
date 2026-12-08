@@ -43,7 +43,10 @@ test('sendCommand preserves the server error and reconciled device state', async
   expect(fetch).toHaveBeenCalledTimes(1)
 })
 
-test('listDevices aborts a stalled request at eight seconds and drains its timer', async () => {
+test.each([
+  ['background', 'Setu did not respond within 8 seconds.'],
+  [true, 'The device refresh did not finish within 8 seconds.'],
+] as const)('listDevices (%s) aborts after eight seconds with the relevant message', async (mode, message) => {
   tokenStorage()
   vi.useFakeTimers()
   let signal: AbortSignal | undefined
@@ -55,7 +58,7 @@ test('listDevices aborts a stalled request at eight seconds and drains its timer
   }))
   const { listDevices } = await import('../../src/lib/api')
 
-  const result = expect(listDevices()).rejects.toThrow('Setu did not respond within 8 seconds.')
+  const result = expect(listDevices(mode)).rejects.toThrow(message)
   await vi.advanceTimersByTimeAsync(7999)
   expect(signal?.aborted).toBe(false)
   await vi.advanceTimersByTimeAsync(1)

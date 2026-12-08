@@ -11,6 +11,7 @@
 import { writable, get, type Writable } from 'svelte/store'
 import {
   listDevices,
+  cancelDeviceList,
   refreshDevice as fetchDeviceRefresh,
   sendCommand,
   addDevice as postDevice,
@@ -22,6 +23,7 @@ import {
   ApiError,
   normalizeDevices,
   type Device,
+  type DeviceRefresh,
   type DeviceSpec,
   type DeviceState,
   type Color,
@@ -229,6 +231,7 @@ function setError(msg: string): void {
 // --- data loading -----------------------------------------------------------
 
 let refreshGeneration = 0
+let pendingSocketStates: Map<string, DeviceState> | undefined
 // Incremented only for server-provided state (REST, command responses, or WS).
 // An optimistic command can then tell whether its pre-command snapshot is still
 // safe to restore after an error.
@@ -248,6 +251,8 @@ function replaceAuthoritativeDevices(next: Device[], before: Map<string, number>
   const merged = next.map((device) => {
     const newer = (authoritativeVersions.get(device.id) ?? 0) !== (before.get(device.id) ?? 0)
     const current = held.get(device.id)
+    const pending = pendingSocketStates?.get(device.id)
+    if (!current && pending) return { ...device, state: pending }
     return newer && current ? { ...device, state: current.state } : device
   })
   const present = new Set(next.map((device) => device.id))
@@ -258,24 +263,28 @@ function replaceAuthoritativeDevices(next: Device[], before: Map<string, number>
   devices.set(merged)
 }
 
-export async function refresh(hardwareRefresh = false): Promise<void> {
+export async function refresh(hardwareRefresh: DeviceRefresh = false): Promise<boolean> {
+  if (!getToken()) return false
   const generation = ++refreshGeneration
+  const socketStates = new Map<string, DeviceState>()
+  pendingSocketStates = socketStates
   // A hardware refresh reads every device and can take seconds. Record what the
   // store already knew, so anything that changes while the request is in flight
   // can be told apart from the older snapshot it answers with.
   const before = new Map(authoritativeVersions)
   try {
     const next = await listDevices(hardwareRefresh)
-    if (generation !== refreshGeneration) return
+    if (generation !== refreshGeneration) return false
     replaceAuthoritativeDevices(next, before)
     connection.set('online')
     lastUpdated.set(Date.now())
     setError('')
+    return true
   } catch (err) {
     // listDevices aborts the previous request when a newer refresh starts. Its
     // rejection is intentionally invisible: only the latest request owns UI
     // state, connection status, and the error toast.
-    if (generation !== refreshGeneration) return
+    if (generation !== refreshGeneration) return false
     if (err instanceof ApiError && err.status === 401) {
       connection.set('unauthorized')
       // A rejected token cannot recover by reconnecting the same WebSocket.
@@ -287,6 +296,9 @@ export async function refresh(hardwareRefresh = false): Promise<void> {
       connection.set('offline')
     }
     setError(err instanceof Error ? err.message : 'failed to load devices')
+    return false
+  } finally {
+    if (pendingSocketStates === socketStates) pendingSocketStates = undefined
   }
 }
 
@@ -722,9 +734,14 @@ function openSocket(): void {
       const deviceID = msg.device_id
       const state = msg.state
       noteAuthoritative(deviceID)
-      devices.update((list) =>
-        list.map((d) => (d.id === deviceID ? { ...d, state } : d)),
-      )
+      devices.update((list) => {
+        if (list.some((d) => d.id === deviceID)) {
+          return list.map((d) => (d.id === deviceID ? { ...d, state } : d))
+        }
+        // The socket can deliver newer state before REST adds the card.
+        pendingSocketStates?.set(deviceID, state)
+        return list
+      })
       lastUpdated.set(Date.now())
     } catch {
       // ignore malformed frames
@@ -768,13 +785,20 @@ export function disconnect(): void {
   sock?.close()
 }
 
+export function suspend(): void {
+  inventoryRefreshPending = false
+  refreshGeneration++
+  pendingSocketStates = undefined
+  cancelDeviceList()
+  disconnect()
+}
+
 // resume re-fetches state and re-primes the socket after the tab returns to the
 // foreground (mobile OSes often suspend or kill backgrounded tabs). The command
 // path never waits on this: actions fire against the cached list immediately.
 export function resume(): void {
-  // Foregrounding after an idle/frozen period must not wait for the backed-off
-  // schedule: perform a real hardware refresh before reconciling the cache.
-  void refresh(true)
+  // Read the cached list immediately. Hardware updates arrive over the socket.
+  void refresh('background')
   // Permissions may have changed while this tab was away.
   void loadSession()
   backoff = 1000 // foreground again — retry eagerly, not at the backed-off pace
@@ -784,11 +808,8 @@ export function resume(): void {
   // zombie as live and refuse to reconnect, so live events stall silently (the
   // header even keeps reading "Live"). Drop any existing socket first — its
   // handlers identity-check `ws`, so nulling `ws` neutralizes them — then
-  // reconnect fresh. refresh() above already re-synced, so the brief reconnect
-  // is effectively free and guarantees a working live channel after resume.
-  const stale = ws
-  ws = null
-  stale?.close()
+  // reconnect fresh. Its initial snapshot also covers changes made while away.
+  disconnect()
   connect()
 }
 

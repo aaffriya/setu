@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"setu/internal/device"
 	"setu/internal/events"
@@ -66,6 +67,56 @@ func (d *refreshDevice) On() error {
 func (d *refreshDevice) Off() error {
 	d.on.Store(false)
 	return nil
+}
+
+func TestListDevicesBackgroundRefresh(t *testing.T) {
+	bus := events.NewBus()
+	dev := &refreshDevice{}
+	mgr := manager.New(bus, []device.Device{dev})
+	defer mgr.Close()
+	updates, _, unsubscribe := bus.SubscribeRecoverable()
+	defer unsubscribe()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	poller := manager.NewPoller(mgr, 0, log)
+	srv := New(Options{Manager: mgr, Poller: poller, Bus: bus, Token: "secret", Logger: log})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	// The coordinator is not running yet. The requests must still return the
+	// cached list, and one queued poll must survive the end of the HTTP request.
+	for range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/api/devices?refresh=background", nil).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer secret")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		var views []manager.DeviceView
+		if err := json.NewDecoder(w.Body).Decode(&views); err != nil || w.Code != http.StatusOK ||
+			len(views) != 1 || views[0].State.Brightness != 0 {
+			t.Fatalf("status %d, cached views %+v, decode error %v", w.Code, views, err)
+		}
+	}
+
+	runCtx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		poller.Run(runCtx)
+		close(done)
+	}()
+	defer func() { stop(); <-done }()
+	select {
+	case ev := <-updates:
+		if ev.Type != events.StateChanged || ev.DeviceID != dev.ID() || ev.State.Brightness != 1 {
+			t.Fatalf("unexpected background update: %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatal("queued background refresh did not publish hardware state")
+	}
+	if err := poller.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := dev.polls.Load(); got != 1 {
+		t.Fatalf("background burst and manual refresh ran %d polls, want 1", got)
+	}
 }
 
 func TestListDevicesHardwareRefresh(t *testing.T) {

@@ -45,8 +45,10 @@ during or within 5 seconds of a cycle reuse its result. A cycle writes the read
 model as each device answers, so a refresh reply is the snapshot taken after it
 — never the cycle's own readings, which a command sent meanwhile has outdated.
 
-The browser sends throttled activity hints. Foreground resume and the header
-refresh request a hardware refresh and reset idle backoff.
+The browser sends throttled activity hints. App startup and foreground resume
+request `refresh=background`, which returns a cached snapshot and queues a
+hardware poll. Poll changes arrive over WebSocket. The header refresh waits
+for the poll. Both reset idle backoff.
 
 ## Online and diagnostics
 
@@ -73,9 +75,10 @@ RAM-only diagnostics entry. Diagnostics never trigger I/O.
   cannot close or replace the current one.
 - Token changes disconnect before reconnecting.
 - `visibilitychange`, `pageshow`, and `online` coalesce into refresh plus eager
-  reconnect; `pagehide` closes the old socket.
-- The initial device request has an 8-second timeout. New refreshes supersede
-  older ones.
+  reconnect. Hiding the page cancels the pending device request and closes the
+  old socket.
+- Device list requests have an 8-second timeout. New refreshes supersede older
+  ones.
 - Commands queue per device to preserve tap order. Reconciled command errors,
   newer WebSocket events, and newer REST results outrank old optimistic state.
 - A device list answers a read that started earlier. It always sets membership

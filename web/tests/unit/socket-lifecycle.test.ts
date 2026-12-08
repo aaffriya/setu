@@ -62,7 +62,7 @@ test('a new account inventory event is not blocked by an old account request or 
   const { s, storage, calls, reply } = await setup()
   s.connect(); FakeSocket.instances[0].open()
   FakeSocket.instances[0].message({ type: 'inventory_changed' })
-  s.disconnect(); s.forgetAccountState(); storage.setItem('setu.token', 'next-account')
+  s.disconnect(); s.forgetAccountState(); (await import('../../src/lib/api')).setToken('next-account')
   s.connect(); const next = FakeSocket.instances[1]; next.open()
   next.message({ type: 'inventory_changed' })
   expect(calls.map(c => c.url)).toEqual(['/api/devices', '/api/session', '/api/devices', '/api/session'])
@@ -76,14 +76,37 @@ test('a new account inventory event is not blocked by an old account request or 
   expect(get(s.devices).map(d => d.id)).toEqual(['next'])
 })
 
-test('resume replaces a half-open socket and requests hardware and permission refresh', async () => {
+test('resume replaces a half-open socket and reads the list while hardware refresh runs separately', async () => {
   const { s, calls, reply } = await setup()
   s.connect(); const old = FakeSocket.instances[0]; old.open()
   s.resume()
   expect(old.close).toHaveBeenCalledOnce()
   expect(FakeSocket.instances).toHaveLength(2)
-  expect(calls.map(c => c.url)).toEqual(['/api/devices?refresh=true', '/api/session'])
-  reply(0, [device()]); reply(1, { role: 'read' }); await flush()
+  expect(calls.map(c => c.url)).toEqual(['/api/devices?refresh=background', '/api/session'])
+  const current = FakeSocket.instances[1]; current.open()
+  current.message({ type: 'snapshot', device_id: 'new', state: device('new', { brightness: 88 }).state })
+  reply(0, [device('new')]); reply(1, { role: 'read' }); await flush()
+  expect(get(s.devices)[0]).toMatchObject({ id: 'new', state: { brightness: 88 } })
+  expect(get(s.lastError)).toBe('')
+})
+
+test('suspending cancels the old list deadline without a toast and resume uses a fresh request', async () => {
+  const { s, calls, fail, reply } = await setup()
+  s.connect()
+  const old = s.refresh(true)
+  s.suspend()
+  expect(calls[0].init.signal?.aborted).toBe(true)
+  expect(FakeSocket.instances[0].close).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(8000)
+  fail(0)
+  expect(await old).toBe(false)
+  expect(get(s.lastError)).toBe('')
+
+  s.resume()
+  expect(calls[1].url).toBe('/api/devices?refresh=background')
+  reply(1, [device('resumed')]); reply(2, { role: 'read' }); await flush()
+  expect(get(s.devices)[0].id).toBe('resumed')
+  expect(get(s.connection)).toBe('online')
 })
 
 test('cache writes coalesce and pagehide flushes the latest device state immediately', async () => {
@@ -98,4 +121,24 @@ test('cache writes coalesce and pagehide flushes the latest device state immedia
   expect(JSON.parse(storage.getItem('setu.devices')!)[0].state.brightness).toBe(40)
   await vi.advanceTimersByTimeAsync(1)
   expect(writes).toHaveBeenCalledTimes(1)
+})
+
+test('a stalled session releases one pending inventory refresh and the queue settles', async () => {
+  const { s, calls, reply } = await setup()
+  s.connect()
+  const socket = FakeSocket.instances[0]
+  socket.open()
+  socket.message({ type: 'inventory_changed' })
+  socket.message({ type: 'inventory_changed' })
+  const session = calls[1]
+  session.init.signal!.addEventListener('abort', () => session.reject(new Error('aborted')))
+  reply(0, [device()])
+  await vi.advanceTimersByTimeAsync(8000)
+  expect(calls.map(call => call.url)).toEqual(['/api/devices', '/api/session', '/api/devices', '/api/session'])
+  reply(2, [device('latest')])
+  reply(3, { role: 'read' })
+  await vi.advanceTimersByTimeAsync(30000)
+  expect(get(s.devices)[0].id).toBe('latest')
+  expect(calls).toHaveLength(4)
+  expect(FakeSocket.instances).toHaveLength(1)
 })

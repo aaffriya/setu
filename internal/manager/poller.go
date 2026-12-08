@@ -42,7 +42,7 @@ func NewPoller(mgr *Manager, interval time.Duration, log *slog.Logger) *Poller {
 		interval: interval,
 		log:      log,
 		activity: make(chan struct{}, 1),
-		refresh:  make(chan chan struct{}),
+		refresh:  make(chan chan struct{}, 1),
 		ready:    make(chan struct{}),
 	}
 }
@@ -101,7 +101,9 @@ func (p *Poller) Run(ctx context.Context) {
 				lastPollAt = now
 			}
 			lastActivity = now
-			reply <- struct{}{}
+			if reply != nil {
+				reply <- struct{}{}
+			}
 			if timer != nil {
 				resetTimer(timer, p.interval)
 				nextPoll = now.Add(p.interval)
@@ -127,6 +129,15 @@ func (p *Poller) Run(ctx context.Context) {
 func (p *Poller) Activity() {
 	select {
 	case p.activity <- struct{}{}:
+	default:
+	}
+}
+
+// RefreshSoon asks for the same poll as Refresh without waiting. A poll
+// already queued satisfies the request, so a burst uses at most one slot.
+func (p *Poller) RefreshSoon() {
+	select {
+	case p.refresh <- nil:
 	default:
 	}
 }

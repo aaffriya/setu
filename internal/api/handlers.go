@@ -11,7 +11,8 @@ import (
 
 // handleListDevices returns all devices with capabilities and current state. A
 // refresh=true request performs a one-shot hardware poll first and then reads
-// the cache, which the poll has already updated.
+// the cache, which the poll has already updated. A refresh=background request
+// schedules the same poll and returns the cached snapshot immediately.
 //
 // The list is the caller's own: an account limited to a few devices never
 // receives the others, so nothing it cannot use ever reaches the browser.
@@ -21,17 +22,19 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, granted(principal, s.mgr.Snapshot()))
 		return
 	}
-	if r.URL.Query().Get("refresh") != "true" {
+	switch r.URL.Query().Get("refresh") {
+	case "background":
+		s.poller.RefreshSoon()
+	case "true":
+		if err := s.poller.Refresh(r.Context()); err != nil {
+			writeError(w, http.StatusGatewayTimeout, "device refresh timed out")
+			return
+		}
+	default:
 		s.poller.Activity()
-		writeJSON(w, http.StatusOK, granted(principal, s.mgr.Snapshot()))
-		return
 	}
 
-	if err := s.poller.Refresh(r.Context()); err != nil {
-		writeError(w, http.StatusGatewayTimeout, "device refresh timed out")
-		return
-	}
-	// Snapshot after the poll rather than overlaying its result: Manager.Poll
+	// For a manual refresh, snapshot after the poll: Manager.Poll
 	// and Manager.Command both write the read model synchronously, so the cache
 	// already holds everything this poll read — plus any command that landed
 	// while it ran, which is newer. Overlaying would put the older reading back

@@ -313,18 +313,25 @@ export type UserResponse = { user: User; token?: string }
 const TOKEN_KEY = 'setu.token'
 const DEVICE_LIST_TIMEOUT_MS = 8000
 const ACTIVITY_SIGNAL_INTERVAL_MS = 30_000
-let activeDeviceListController: AbortController | undefined
+let cancelActiveDeviceList: (() => void) | undefined
 let lastActivitySignal = 0
 
-export function getToken(): string {
+let tabToken: string | undefined
+
+export function getStoredToken(): string | undefined {
   try {
     return localStorage.getItem(TOKEN_KEY) ?? ''
   } catch {
-    return ''
+    return undefined
   }
 }
 
+export function getToken(): string {
+  return tabToken ??= getStoredToken() ?? ''
+}
+
 export function setToken(token: string): void {
+  tabToken = token
   try {
     localStorage.setItem(TOKEN_KEY, token)
   } catch {
@@ -489,28 +496,41 @@ async function failure(res: Response): Promise<ApiError> {
   return new ApiError(res.status, msg, device)
 }
 
-export async function listDevices(hardwareRefresh = false): Promise<Device[]> {
+export type DeviceRefresh = boolean | 'background'
+
+export function cancelDeviceList(): void {
+  cancelActiveDeviceList?.()
+}
+
+export async function listDevices(hardwareRefresh: DeviceRefresh = false): Promise<Device[]> {
   // Only the newest snapshot request is useful. Abort an older one immediately
   // so a slow pre-resume/pre-token-change response cannot finish after it and
   // overwrite newer state in the store.
-  activeDeviceListController?.abort()
+  cancelDeviceList()
   const controller = new AbortController()
-  activeDeviceListController = controller
   let timedOut = false
   const timeout = setTimeout(() => {
     timedOut = true
     controller.abort()
   }, DEVICE_LIST_TIMEOUT_MS)
+  const cancel = () => {
+    clearTimeout(timeout)
+    controller.abort()
+  }
+  cancelActiveDeviceList = cancel
 
   try {
-    const path = hardwareRefresh ? '/api/devices?refresh=true' : '/api/devices'
+    const path = hardwareRefresh ? `/api/devices?refresh=${hardwareRefresh}` : '/api/devices'
     return normalizeDevices(await request<unknown>(path, { signal: controller.signal }))
   } catch (err) {
-    if (timedOut) throw new Error('Setu did not respond within 8 seconds.')
+    if (timedOut) {
+      if (hardwareRefresh === true) throw new Error('The device refresh did not finish within 8 seconds.')
+      throw new Error('Setu did not respond within 8 seconds.')
+    }
     throw err
   } finally {
     clearTimeout(timeout)
-    if (activeDeviceListController === controller) activeDeviceListController = undefined
+    if (cancelActiveDeviceList === cancel) cancelActiveDeviceList = undefined
   }
 }
 
@@ -702,7 +722,14 @@ function asUser(value: unknown): User | undefined {
 // getSession answers "who am I, and what may I do?". A failure is not fatal: the
 // app falls back to showing everything and lets the server refuse what it must.
 export async function getSession(): Promise<Session> {
-  const value = await request<unknown>('/api/session')
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), DEVICE_LIST_TIMEOUT_MS)
+  let value: unknown
+  try {
+    value = await request<unknown>('/api/session', { signal: controller.signal })
+  } finally {
+    clearTimeout(timeout)
+  }
   if (!isRecord(value)) throw new Error('Setu returned an invalid session.')
   return {
     name: asString(value.name),

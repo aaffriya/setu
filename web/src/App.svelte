@@ -17,13 +17,14 @@
     connect,
     disconnect,
     resume,
+    suspend,
     command,
     session,
     loadSession,
     forgetAccountState,
     type ConnectionStatus,
   } from './lib/store'
-  import { getToken, setToken, signalActivity } from './lib/api'
+  import { getStoredToken, getToken, setToken, signalActivity } from './lib/api'
   import { getTheme, setTheme, type Theme } from './lib/theme'
   import { canInstall, isStandalone, isIOS, secureContext, promptInstall } from './lib/pwa'
   import DeviceCard from './lib/components/DeviceCard.svelte'
@@ -87,11 +88,13 @@
   // Reset wipes every client-side preference (scenes, rooms, layout, theme, …)
   // but keeps the access token so the user stays signed in.
   function resetApp() {
-    let t: string | null = null
+    suspend()
+    forgetAccountState()
     try {
-      t = localStorage.getItem('setu.token')
-      localStorage.clear()
-      if (t) localStorage.setItem('setu.token', t)
+      for (let index = localStorage.length - 1; index >= 0; index--) {
+        const key = localStorage.key(index)
+        if (key?.startsWith('setu.') && key !== 'setu.token') localStorage.removeItem(key)
+      }
     } catch {
       // storage disabled — nothing to clear
     }
@@ -159,6 +162,7 @@
   let now = $state(Date.now())
   $effect(() => {
     if ($connection === 'online') return
+    now = Date.now()
     const t = setInterval(() => (now = Date.now()), 5000)
     return () => clearInterval(t)
   })
@@ -213,7 +217,7 @@
     }
     window.addEventListener('pointermove', onDragMove)
     window.addEventListener('pointerup', endDrag)
-    window.addEventListener('pointercancel', endDrag)
+    window.addEventListener('pointercancel', cancelDrag)
   }
   function onDragMove(e: PointerEvent) {
     if (!draggingId) return
@@ -232,13 +236,16 @@
       const ids = orderDevices(get(devices), get(order)).map((d) => d.id)
       moveDevice(ids, draggingId, overId)
     }
+    cancelDrag()
+  }
+  function cancelDrag() {
     draggingId = null
     overId = null
     dragDX = 0
     dragDY = 0
     window.removeEventListener('pointermove', onDragMove)
     window.removeEventListener('pointerup', endDrag)
-    window.removeEventListener('pointercancel', endDrag)
+    window.removeEventListener('pointercancel', cancelDrag)
   }
   // The drag-lift visual (transform + shadow) goes on an INNER wrapper, never on
   // the grid item itself: the masonry action writes grid-row-end/align-self to the
@@ -254,12 +261,13 @@
   // Coalesce them into one refresh + socket recycle so resume never starts a
   // small storm of duplicate REST requests and short-lived sockets.
   let resumeTimer: ReturnType<typeof setTimeout> | undefined
+  let started = false
   function scheduleResume() {
     if (document.visibilityState !== 'visible') return
     clearTimeout(resumeTimer)
     resumeTimer = setTimeout(() => {
       resumeTimer = undefined
-      if (document.visibilityState === 'visible') resume()
+      if (document.visibilityState === 'visible') startOrResume()
     }, 100)
   }
   function cancelScheduledResume() {
@@ -268,7 +276,7 @@
   }
   function onVisibility() {
     if (document.visibilityState === 'visible') scheduleResume()
-    else cancelScheduledResume()
+    else onPageHide()
   }
   function onPageShow(event: PageTransitionEvent) {
     // A fresh document already refreshes in onMount. pageshow matters when the
@@ -277,15 +285,16 @@
   }
   function onPageHide() {
     cancelScheduledResume()
-    // pagehide also covers bfcache entry, where onDestroy deliberately does not
-    // run. Drop the socket now; pageshow will reconnect it if the page returns.
-    disconnect()
+    cancelDrag()
+    suspend()
   }
 
   function refreshDevices(after?: () => void) {
     initialRefreshDone = false
-    return refresh(true)
-      .then(() => after?.())
+    return refresh('background')
+      .then((loaded) => {
+        if (loaded) after?.()
+      })
       .finally(() => {
         initialRefreshDone = true
       })
@@ -308,26 +317,52 @@
 
   // Manifest shortcuts (long-press / jump-list) launch the app at /?do=all_off|all_on.
   // Fire the matching power command at every switchable device, then strip the
-  // param so a refresh can't replay it. Runs after the first refresh so it acts
-  // on the live device list, not just whatever was cached.
-  function runLaunchAction() {
+  // param before waiting for an authenticated device list so a reload cannot
+  // replay a pending shortcut.
+  function takeLaunchAction(): (() => void) | undefined {
     const params = new URLSearchParams(location.search)
     const action = params.get('do')
     if (action !== 'all_off' && action !== 'all_on') return
-    const want = action === 'all_off' ? 'off' : 'on'
-    for (const d of get(devices)) {
-      if (d.capabilities.includes('switch')) void command(d.id, want)
-    }
     params.delete('do')
     const qs = params.toString()
     history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + location.hash)
+    return () => {
+      const want = action === 'all_off' ? 'off' : 'on'
+      for (const d of get(devices)) {
+        if (d.capabilities.includes('switch')) void command(d.id, want)
+      }
+    }
+  }
+
+  function reloadChangedAccount() {
+    const stored = getStoredToken()
+    if (stored === undefined || stored === token) return false
+    suspend()
+    forgetAccountState()
+    location.reload()
+    return true
+  }
+
+  function onStorage(event: StorageEvent) {
+    if (event.key === null || event.key === 'setu.token') reloadChangedAccount()
+  }
+
+  function startOrResume() {
+    if (reloadChangedAccount()) return
+    if (started) {
+      resume()
+      return
+    }
+    started = true
+    void refreshDevices(takeLaunchAction())
+    void loadSession()
+    connect()
   }
 
   onMount(() => {
-    void refreshDevices(runLaunchAction)
-    void loadSession()
-    connect()
+    if (document.visibilityState === 'visible') startOrResume()
     document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('storage', onStorage)
     window.addEventListener('online', scheduleResume)
     window.addEventListener('pageshow', onPageShow)
     window.addEventListener('pagehide', onPageHide)
@@ -336,11 +371,11 @@
   // Clean up listeners and the socket so nothing leaks (matters on mobile).
   onDestroy(() => {
     document.removeEventListener('visibilitychange', onVisibility)
+    window.removeEventListener('storage', onStorage)
     window.removeEventListener('online', scheduleResume)
     window.removeEventListener('pageshow', onPageShow)
     window.removeEventListener('pagehide', onPageHide)
-    cancelScheduledResume()
-    disconnect()
+    onPageHide()
   })
 
   function saveToken() {

@@ -109,6 +109,12 @@ test('shipping binary embeds the built app, enforces auth, registers all drivers
     const { context, page, errors } = await contextFor(origin)
     try {
       await page.getByRole('button', { name: 'Settings', exact: true }).waitFor()
+      await page.getByRole('heading', { name: 'No devices yet' }).waitFor()
+      const secondTab = await context.newPage()
+      await secondTab.goto(origin)
+      await secondTab.evaluate(() => localStorage.setItem('setu.token', 'expired-fixture'))
+      await page.getByRole('heading', { name: 'Connect to Setu' }).waitFor()
+      await secondTab.close()
       assert.deepEqual(errors, [])
     } finally { await context.close() }
   } finally { await stop(child) }
@@ -145,10 +151,42 @@ test('built browser, real API, devices, grants, events and persisted restart agr
     await page.waitForFunction(() => document.querySelector('[role="switch"]')?.getAttribute('aria-checked') === 'true')
     assert.equal((await api(server.origin, '/api/devices'))[0].state.on, true)
 
+    // Model a phone backgrounding the page, then returning after a change it
+    // could not have heard on the suspended socket.
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await api(server.origin, `/api/devices/${lamp.id}/command`, 'POST', { action: 'off' })
+    assert.equal(await page.getByRole('switch', { name: 'Reading lamp' }).getAttribute('aria-checked'), 'true')
+    const resumeRequests = []
+    const recordResumeRequest = request => {
+      const url = new URL(request.url())
+      if (url.pathname === '/api/devices' || url.pathname === '/api/session') {
+        resumeRequests.push(url.pathname + url.search)
+      }
+    }
+    page.on('request', recordResumeRequest)
+    const resumed = page.waitForResponse(r => r.url().endsWith('/api/devices?refresh=background'))
+    const socket = page.waitForEvent('websocket')
+    await page.evaluate(() => {
+      Reflect.deleteProperty(document, 'visibilityState')
+      document.dispatchEvent(new Event('visibilitychange'))
+      window.dispatchEvent(new Event('online'))
+    })
+    assert.equal((await resumed).status(), 200)
+    await socket
+    await page.waitForFunction(() => document.querySelector('[role="switch"]')?.getAttribute('aria-checked') === 'false')
+    assert.equal(await page.getByText('Setu did not respond within 8 seconds.').count(), 0)
+
+    // Both foreground events belong to one resume. Once this later user
+    // interaction completes, the reconnect must still have made one request each.
     // The account screen must expose a generated token until deliberately saved.
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     await page.getByRole('button', { name: /^People/ }).click()
     const people = page.getByRole('dialog', { name: 'People', exact: true })
+    page.off('request', recordResumeRequest)
+    assert.deepEqual(resumeRequests.sort(), ['/api/devices?refresh=background', '/api/session'])
     await people.getByRole('button', { name: '+ Add person', exact: true }).click()
     await people.getByRole('textbox', { name: 'Name', exact: true }).fill('Guest')
     assert.equal(await people.getByRole('checkbox').isChecked(), false)
